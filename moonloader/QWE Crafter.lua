@@ -41,7 +41,7 @@ local UPD = { busy = false, code = nil, ver = nil, dev = false }
 _G.QWE_CRAFTER_UPD = UPD
 local function setStatus(code, ver) UPD.code, UPD.ver = code, ver end
 
--- ===================== автообновление (общий блок QWE, загрузчик v2) =====================
+-- ===================== автообновление (общий блок QWE, загрузчик v3) =====================
 -- Одинаковый во всех загрузчиках QWE (источник: _tools/qwe-updater/updater.part.lua).
 -- Перед блоком загрузчик задаёт: REPO, DAT, TMPJ, TMPD, CORE_DEF, MIN_CORE, MARK, LOG, DEV_SKIP,
 -- UPD, setStatus, readFile, writeFile, exists, verNum.
@@ -54,12 +54,39 @@ local function setStatus(code, ver) UPD.code, UPD.ver = code, ver end
 --  * ошибка сети / 404 / зависание больше не оставляет «Проверяю…» навсегда.
 --  * все скачивания идут из одного потока загрузчика, не из колбэков и не из потоков ядра.
 --  * загрузчик обновляет сам себя, если в version.json "loader" больше LOADER_VER.
-local LOADER_VER = 2
+-- v3: сначала наш сервер в Москве (зеркало main, синхронизация раз в минуту, без кэша) —
+--     быстрее GitHub из РФ. Сервер недоступен или отдал не то — всё как в v2, через GitHub.
+-- v4: бета-канал для тестеров. Ядро (модуль QWE Hub) пишет config\qwe_hub\channel.txt = «beta», если у
+--     аккаунта роль «Тестер». Тогда сравниваем версии на ветках beta и main и ставим ту, что новее
+--     (ветки beta нет или она старее — как у всех, main). Зеркало беты: upd.thepleinair.space/<репо>-beta/.
+local LOADER_VER = 4
 
 local dls = require('moonloader').download_status or {}
 local ST_DATA = dls.STATUS_ENDDOWNLOADDATA or 6
 local ST_END  = dls.STATUSEX_ENDDOWNLOAD
 local RAW_MAIN = 'https://raw.githubusercontent.com/' .. REPO .. '/main/'
+local MIRROR = 'https://upd.thepleinair.space/' .. REPO:match('[^/]+$') .. '/'
+-- адреса по ветке: main — как раньше, beta — своя ветка и своя папка на сервере
+local function rawOf(b) return b == 'beta' and ('https://raw.githubusercontent.com/' .. REPO .. '/beta/') or RAW_MAIN end
+local function mirrorOf(b) return b == 'beta' and ('https://upd.thepleinair.space/' .. REPO:match('[^/]+$') .. '-beta/') or MIRROR end
+-- свои временные файлы: опоздавшая закачка с зеркала не попадёт в файл закачки с GitHub
+local MTMPJ, MTMPD = TMPJ .. '.m', TMPD .. '.m'
+-- Скачивания в MoonLoader идут по одному: недоступный сервер держит очередь ~40 с. Неудачу помним
+-- 6 часов в общем для всех QWE файле (его же читает модуль QWE Hub в ядрах), удача отметку снимает.
+local MSEP = package.config:sub(1, 1)
+local MDIR = getWorkingDirectory() .. MSEP .. 'config' .. MSEP .. 'qwe_hub'
+local MFILE = MDIR .. MSEP .. 'mirror.txt'
+local function mirrorBad()
+	local s = readFile(MFILE) or ''
+	local st, t = s:match('^(%a+)%s+(%d+)')
+	return st == 'bad' and os.time() - (tonumber(t) or 0) < 6 * 3600
+end
+local function mirrorMark(ok)
+	pcall(function() if not doesDirectoryExist(MDIR) then createDirectory(MDIR) end end)
+	writeFile(MFILE, (ok and 'ok ' or 'bad ') .. os.time())
+end
+-- бета-канал: файл пишет ядро по роли «Тестер» из бота QWE Hub
+local function betaOn() return ((readFile(MDIR .. MSEP .. 'channel.txt') or ''):match('^%s*(%a+)')) == 'beta' end
 
 -- скачать и дождаться (только внутри потока). Вернёт содержимое или nil.
 local function fetch(url, path, sec)
@@ -89,8 +116,8 @@ local function parseJson(s)
 end
 
 -- адрес файлов на свежем коммите main (или nil, если API недоступен)
-local function freshBase()
-	local s = fetch('https://api.github.com/repos/' .. REPO .. '/commits/main?t=' .. os.time(), TMPJ, 20)
+local function freshBase(b)
+	local s = fetch('https://api.github.com/repos/' .. REPO .. '/commits/' .. (b or 'main') .. '?t=' .. os.time(), TMPJ, 20)
 	local sha = s and s:match('^%s*{%s*"sha"%s*:%s*"(%x+)"')
 	if sha and #sha == 40 then return 'https://raw.githubusercontent.com/' .. REPO .. '/' .. sha .. '/' end
 	return nil
@@ -113,11 +140,84 @@ local function installLoader(s)
 	return false
 end
 
+-- новый загрузчик с адреса base: проверяем и ставим (не вышло — не беда, ядро важнее)
+local function tryLoader(base, j, tmp)
+	if not j.file then return end
+	local s = fetch(base .. j.file .. '?t=' .. os.time(), tmp, 30)
+	if s and #s > 2000 and s:find(MARK, 1, true) and loadstring(s) then
+		if installLoader(s) then print(LOG .. ' loader updated to v' .. tostring(j.loader)) end
+	end
+end
+
+-- записать новое ядро (старое — в .bak); 'reload' — перезапустить
+local function installCore(bc, j, curVer)
+	if not bc then setStatus('uptodate', curVer); return end
+	if exists(DAT) then writeFile(DAT .. '.bak', readFile(DAT) or '') end
+	if not writeFile(DAT, bc) or readFile(DAT) ~= bc then
+		local old = readFile(DAT .. '.bak'); if old then writeFile(DAT, old) end
+		setStatus('writeerr', j.version); return
+	end
+	setStatus('updated', j.version)
+	return 'reload'
+end
+
+-- проверка через наш сервер. false — сервер не помог, идём на GitHub
+local function mirrorCheck(curVer, B)
+	local MIRROR = mirrorOf(B)
+	-- галочка «Резервная ссылка (РФ)» в Настройках снята — ядро ставит UPD.mirror = false
+	if UPD.mirror == false or mirrorBad() then return false end
+	local j = parseJson(fetch(MIRROR .. 'version.json?t=' .. os.time(), MTMPJ, 12))
+	if not j or not j.version then mirrorMark(false); return false end
+	mirrorMark(true)
+	UPD.latest = j.version
+	local coreNew = verNum(j.version) > verNum(curVer)
+	local loaderNew = (tonumber(j.loader) or 0) > LOADER_VER
+	if not coreNew and not loaderNew then setStatus('uptodate', curVer); return end
+	if UPD.dev then
+		setStatus(coreNew and 'devnewer' or 'uptodate', coreNew and j.version or curVer); return
+	end
+	local bc
+	if coreNew then
+		setStatus('updating', j.version)
+		-- 2 попытки: сервер мог как раз подтягивать коммит и отдать ядро от прошлой версии
+		for i = 1, 2 do
+			local s = fetch(MIRROR .. (j.core or CORE_DEF) .. '?t=' .. os.time(), MTMPD, 60)
+			if goodCore(s, j.size) then bc = s; break end
+			if i < 2 then wait(5000) end
+		end
+		if not bc then print(LOG .. ' mirror: core failed, trying GitHub'); mirrorMark(false); return false end
+	end
+	if loaderNew then tryLoader(MIRROR, j, MTMPD) end
+	return installCore(bc, j, curVer)
+end
+
+-- версия на ветке b (сначала наш сервер, потом GitHub) — только чтобы выбрать ветку
+local function peekVer(b)
+	local j
+	if UPD.mirror ~= false and not mirrorBad() then j = parseJson(fetch(mirrorOf(b) .. 'version.json?t=' .. os.time(), MTMPJ, 12)) end
+	if not j or not j.version then j = parseJson(fetch(rawOf(b) .. 'version.json?t=' .. os.time(), TMPJ, 20)) end
+	return j and j.version and tostring(j.version) or nil
+end
+-- тестер: бета, если она новее main
+local function pickBranch()
+	if not betaOn() then return 'main' end
+	local vb = peekVer('beta')
+	if not vb then return 'main' end
+	local vm = peekVer('main')
+	if not vm or verNum(vb) > verNum(vm) then return 'beta' end
+	return 'main'
+end
+
 local function runCheck(manual, curVer)
+	local B = pickBranch()
+	UPD.channel = B
+	local RAW_MAIN = rawOf(B)
+	local m = mirrorCheck(curVer, B)
+	if m ~= false then return m end
 	local j = parseJson(fetch(RAW_MAIN .. 'version.json?t=' .. os.time(), TMPJ))
 	if not j or not j.version then
 		-- raw недоступен — пробуем через свежий коммит
-		local base = freshBase()
+		local base = freshBase(B)
 		j = base and parseJson(fetch(base .. 'version.json?t=' .. os.time(), TMPJ))
 		if not j or not j.version then setStatus('neterr', curVer); return end
 	end
@@ -130,7 +230,7 @@ local function runCheck(manual, curVer)
 	end
 
 	-- version.json с main мог прийти из кэша: берём пару version.json + ядро с одного свежего коммита
-	local base = freshBase()
+	local base = freshBase(B)
 	if base then
 		local j2 = parseJson(fetch(base .. 'version.json?t=' .. os.time(), TMPJ))
 		if j2 and j2.version then
@@ -163,21 +263,8 @@ local function runCheck(manual, curVer)
 	end
 
 	-- загрузчик: не скачался — не беда, ядро всё равно ставим, загрузчик в следующий раз
-	if loaderNew and j.file then
-		local s = fetch((base or RAW_MAIN) .. j.file .. '?t=' .. os.time(), TMPD, 30)
-		if s and #s > 2000 and s:find(MARK, 1, true) and loadstring(s) then
-			if installLoader(s) then print(LOG .. ' loader updated to v' .. tostring(j.loader)) end
-		end
-	end
-
-	if not bc then setStatus('uptodate', curVer); return end
-	if exists(DAT) then writeFile(DAT .. '.bak', readFile(DAT) or '') end
-	if not writeFile(DAT, bc) or readFile(DAT) ~= bc then
-		local old = readFile(DAT .. '.bak'); if old then writeFile(DAT, old) end
-		setStatus('writeerr', j.version); return
-	end
-	setStatus('updated', j.version)
-	return 'reload' -- перезапуск делает updWorker, вне pcall
+	if loaderNew then tryLoader(base or RAW_MAIN, j, TMPD) end
+	return installCore(bc, j, curVer) -- 'reload': перезапуск делает updWorker, вне pcall
 end
 
 -- ядро просит проверку — только ставим заявку; выполняет её поток загрузчика (updWorker)
@@ -202,10 +289,21 @@ local function updWorker()
 	end
 end
 
--- ядра нет совсем (поставили только загрузчик): скачать с GitHub и перезапуститься
+-- ядра нет совсем (поставили только загрузчик): скачать (сервер, потом GitHub) и перезапуститься
 local function firstInstall()
 	wait(3000)
 	for _ = 1, 3 do
+		local mj = not mirrorBad() and parseJson(fetch(MIRROR .. 'version.json?t=' .. os.time(), MTMPJ, 12))
+		if mj == nil then mirrorMark(false) end
+		if mj and mj.version then
+			local s = fetch(MIRROR .. (mj.core or CORE_DEF) .. '?t=' .. os.time(), MTMPD, 60)
+			if goodCore(s, mj.size) and writeFile(DAT, s) then
+				UPD.busy = false
+				wait(300)
+				thisScript():reload()
+				return
+			end
+		end
 		local base = freshBase()
 		local j = base and parseJson(fetch(base .. 'version.json?t=' .. os.time(), TMPJ))
 		local s = fetch((base or RAW_MAIN) .. ((j and j.core) or CORE_DEF) .. '?t=' .. os.time(), TMPD, 90)

@@ -59,7 +59,9 @@ local function setStatus(code, ver) UPD.code, UPD.ver = code, ver end
 -- v4: бета-канал для тестеров. Ядро (модуль QWE Hub) пишет config\qwe_hub\channel.txt = «beta», если у
 --     аккаунта роль «Тестер». Тогда сравниваем версии на ветках beta и main и ставим ту, что новее
 --     (ветки beta нет или она старее — как у всех, main). Зеркало беты: upd.thepleinair.space/<репо>-beta/.
-local LOADER_VER = 4
+-- v5: «сервер недоступен» — только если он молчал 8 с и дольше. Быстрый отказ или 404 (нет одного файла)
+--     больше не отключает сервер на 6 часов всем QWE-скриптам.
+local LOADER_VER = 5
 
 local dls = require('moonloader').download_status or {}
 local ST_DATA = dls.STATUS_ENDDOWNLOADDATA or 6
@@ -88,7 +90,7 @@ end
 -- бета-канал: файл пишет ядро по роли «Тестер» из бота QWE Hub
 local function betaOn() return ((readFile(MDIR .. MSEP .. 'channel.txt') or ''):match('^%s*(%a+)')) == 'beta' end
 
--- скачать и дождаться (только внутри потока). Вернёт содержимое или nil.
+-- скачать и дождаться (только внутри потока). Вернёт содержимое или nil и «долго ли молчали» (8 с и больше).
 local function fetch(url, path, sec)
 	os.remove(path)
 	local job = { done = false, ok = false }
@@ -96,15 +98,17 @@ local function fetch(url, path, sec)
 		if st == ST_DATA then job.ok = true; job.done = true
 		elseif ST_END and st == ST_END then job.done = true end
 	end)
-	if not called then return nil end
-	local n = (sec or 25) * 10
+	if not called then return nil, false end
+	local all = (sec or 25) * 10
+	local n = all
 	while not job.done and n > 0 do wait(100); n = n - 1 end
+	local slow = all - n >= 80
 	-- конец без данных: на всякий случай даём долететь STATUS_ENDDOWNLOADDATA
 	if job.done and not job.ok then wait(300) end
 	wait(100)
 	local s = readFile(path); os.remove(path)
-	if job.ok and s and #s > 0 then return s end
-	return nil
+	if job.ok and s and #s > 0 then return s, false end
+	return nil, slow
 end
 
 local function parseJson(s)
@@ -166,8 +170,12 @@ local function mirrorCheck(curVer, B)
 	local MIRROR = mirrorOf(B)
 	-- галочка «Резервная ссылка (РФ)» в Настройках снята — ядро ставит UPD.mirror = false
 	if UPD.mirror == false or mirrorBad() then return false end
-	local j = parseJson(fetch(MIRROR .. 'version.json?t=' .. os.time(), MTMPJ, 12))
-	if not j or not j.version then mirrorMark(false); return false end
+	local s0, slow = fetch(MIRROR .. 'version.json?t=' .. os.time(), MTMPJ, 12)
+	local j = parseJson(s0)
+	if not j or not j.version then
+		if slow then mirrorMark(false) end
+		return false
+	end
 	mirrorMark(true)
 	UPD.latest = j.version
 	local coreNew = verNum(j.version) > verNum(curVer)
@@ -181,11 +189,12 @@ local function mirrorCheck(curVer, B)
 		setStatus('updating', j.version)
 		-- 2 попытки: сервер мог как раз подтягивать коммит и отдать ядро от прошлой версии
 		for i = 1, 2 do
-			local s = fetch(MIRROR .. (j.core or CORE_DEF) .. '?t=' .. os.time(), MTMPD, 60)
+			local s
+			s, slow = fetch(MIRROR .. (j.core or CORE_DEF) .. '?t=' .. os.time(), MTMPD, 60)
 			if goodCore(s, j.size) then bc = s; break end
 			if i < 2 then wait(5000) end
 		end
-		if not bc then print(LOG .. ' mirror: core failed, trying GitHub'); mirrorMark(false); return false end
+		if not bc then print(LOG .. ' mirror: core failed, trying GitHub'); if slow then mirrorMark(false) end return false end
 	end
 	if loaderNew then tryLoader(MIRROR, j, MTMPD) end
 	return installCore(bc, j, curVer)
@@ -293,8 +302,12 @@ end
 local function firstInstall()
 	wait(3000)
 	for _ = 1, 3 do
-		local mj = not mirrorBad() and parseJson(fetch(MIRROR .. 'version.json?t=' .. os.time(), MTMPJ, 12))
-		if mj == nil then mirrorMark(false) end
+		local mj
+		if not mirrorBad() then
+			local s0, slow = fetch(MIRROR .. 'version.json?t=' .. os.time(), MTMPJ, 12)
+			mj = parseJson(s0)
+			if not mj and slow then mirrorMark(false) end
+		end
 		if mj and mj.version then
 			local s = fetch(MIRROR .. (mj.core or CORE_DEF) .. '?t=' .. os.time(), MTMPD, 60)
 			if goodCore(s, mj.size) and writeFile(DAT, s) then

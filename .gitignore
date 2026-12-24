@@ -19,3 +19,6 @@ qwe_crafter_core.dat.new
 *.zip
 __pycache__/
 promo/
+
+/preview-2.0/
+/bak/

@@ -1,11 +1,15 @@
 {
-  "version": "1.0.4",
-  "date": "13.12.2026",
+  "version": "1.0.5",
+  "date": "24.12.2026",
   "file": "moonloader/QWE Crafter.lua",
   "core": "moonloader/qwe_crafter_core.dat",
-  "size": 586092,
+  "size": 586326,
   "loader": 5,
   "notes": [
+    [
+      "1.0.5",
+      "Кнопка копирования UID теперь копирует сам UID, даже если он скрыт на экране."
+    ],
     [
       "1.0.4",
       "Исправлены просадки FPS."
